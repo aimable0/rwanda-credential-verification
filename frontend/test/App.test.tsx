@@ -33,6 +33,18 @@ describe("landing and 404", () => {
   });
 });
 
+describe("privacy page", () => {
+  it("shows the policy with no wallet and is linked from the footer", async () => {
+    mockApi(baseRoutes());
+    renderAt("/privacy");
+    expect(screen.getByRole("heading", { level: 1, name: "Privacy Policy" })).toBeInTheDocument();
+    expect(screen.getAllByRole("heading", { level: 2 })).toHaveLength(9);
+    expect(screen.queryByText(/\{\{/)).not.toBeInTheDocument();
+    const footer = within(screen.getByRole("navigation", { name: "More" }));
+    expect(footer.getByRole("link", { name: "Privacy" })).toHaveAttribute("href", "/privacy");
+  });
+});
+
 /* ---------- Phone menu ---------- */
 
 describe("phone menu", () => {

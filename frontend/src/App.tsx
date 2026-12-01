@@ -542,6 +542,7 @@ function Footer({ contractAddress }: { contractAddress: string }) {
         <nav className="footer-links" aria-label="More">
           <Link to="/about">About</Link>
           <Link to="/guide">User guide</Link>
+          <Link to="/privacy">Privacy</Link>
         </nav>
         <span>
           Registry contract on Sepolia{" "}
@@ -620,9 +621,10 @@ function AboutPage() {
           <section className="role-card">
             <h2 className="panel-title">Zero-storage privacy</h2>
             <p className="panel-text">
-              No names, degree titles or dates are written to the blockchain,
-              only a hash and the certificate number. The database keeps no
-              personal documents either.
+              No names, degree titles or award dates are written to the
+              blockchain: only a hash, the certificate number, the issuer's
+              wallet and the issue time. The database keeps no personal
+              documents either.
             </p>
           </section>
           <section className="role-card">
@@ -686,6 +688,108 @@ function AboutPage() {
             certificate. The certificate number is stored on the chain in
             plain form, with the institution code in front, because it is part
             of the reference code.
+          </p>
+        </section>
+      </div>
+    </>
+  );
+}
+
+/* ---------- Privacy policy ---------- */
+
+function PrivacyPage() {
+  return (
+    <>
+      <PageHead title="Privacy Policy" />
+
+      <div className="role-grid">
+        <section className="role-card">
+          <h2 className="panel-title">What this service is</h2>
+          <p className="panel-text">
+            A student prototype that checks whether the details on a
+            certificate match a record its issuer placed on the Ethereum
+            Sepolia test network. It is not yet used for real certificates.
+          </p>
+        </section>
+
+        <section className="role-card">
+          <h2 className="panel-title">What we never store</h2>
+          <p className="panel-text">
+            The holder's name, qualification title, programme and
+            classification. These are used once to compute a fingerprint (a
+            hash) and then discarded. We never store certificate files.
+          </p>
+        </section>
+
+        <section className="role-card">
+          <h2 className="panel-title">What we do store</h2>
+          <p className="panel-text">
+            For institutions: name, code, type, wallet address, and
+            accreditation status with its dates. For each credential:
+            reference code, hash, a holder reference (a short one-way code
+            computed from the holder's name and certificate number), award
+            date and credential type. For each check: the certificate number
+            entered, the test scenario label chosen on the form, the result,
+            the time and how long it took. We do not store the other details a
+            verifier types.
+          </p>
+        </section>
+
+        <section className="role-card">
+          <h2 className="panel-title">What is public and permanent</h2>
+          <p className="panel-text">
+            The hash, reference code, issuing wallet, and issue and revocation
+            times are written to a public blockchain. Anyone can read them and
+            no one can delete them, which is why no personal details are ever
+            written there.
+          </p>
+        </section>
+
+        <section className="role-card">
+          <h2 className="panel-title">Keys and sign-in</h2>
+          <p className="panel-text">
+            We never ask for, hold or send a private key. Institutions sign in
+            by signing a one-time message in their own wallet, and the session
+            lasts two hours. The sign-in token is kept in your browser's
+            session storage and is cleared when the tab is closed.
+          </p>
+        </section>
+
+        <section className="role-card">
+          <h2 className="panel-title">Who else receives data</h2>
+          <p className="panel-text">
+            Blockchain reads go through Alchemy, which receives hashes and
+            reference codes only. The site is hosted on DigitalOcean in
+            Belgium. Pages load their fonts from Google
+            Fonts, which receives your IP address. Institutions send
+            transactions through their own MetaMask wallet and its network
+            provider. We do not sell or share data with anyone else.
+          </p>
+        </section>
+
+        <section className="role-card">
+          <h2 className="panel-title">Verifying</h2>
+          <p className="panel-text">
+            You need no account, no wallet and no payment. A failed check shows
+            no details about any record.
+          </p>
+        </section>
+
+        <section className="role-card">
+          <h2 className="panel-title">Your choices</h2>
+          <p className="panel-text">
+            An institution can ask for its account data to be removed by
+            contacting us. A revoked credential stays on the chain marked as
+            revoked; the original record is never changed.
+          </p>
+        </section>
+
+        <section className="role-card">
+          <h2 className="panel-title">Contact</h2>
+          <p className="panel-text">
+            <a href="mailto:aimablenkurikiyimana1@gmail.com">
+              aimablenkurikiyimana1@gmail.com
+            </a>
           </p>
         </section>
       </div>
@@ -2835,6 +2939,7 @@ export default function App() {
             <Route path="/" element={<Landing />} />
             <Route path="/about" element={<AboutPage />} />
             <Route path="/guide" element={<GuidePage />} />
+            <Route path="/privacy" element={<PrivacyPage />} />
             <Route
               path="/register"
               element={

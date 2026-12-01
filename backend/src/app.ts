@@ -562,7 +562,7 @@ app.get(
   },
 );
 
-// 6. Verification Endpoint (Figure 3.5b Steps 2-12):
+// 6. Verification Endpoint
 // Mandatory field re-entry + reference code -> recompute hash -> check Sepolia contract -> log result
 app.post("/api/credentials/verify", async (req: Request, res: Response) => {
   const startTime = Date.now();
@@ -576,7 +576,7 @@ app.post("/api/credentials/verify", async (req: Request, res: Response) => {
       programme,
       classification,
       awardDate,
-      scenarioType = "GENUINE", // Supports Section 3.2.4 Evaluation logging ('GENUINE', 'TAMPERED', 'FABRICATED', 'REVOKED')
+      scenarioType = "GENUINE", // Supports Evaluation logging ('GENUINE', 'TAMPERED', 'FABRICATED', 'REVOKED')
     } = req.body;
 
     // The verifier types the certificate number and picks the institution; together they
