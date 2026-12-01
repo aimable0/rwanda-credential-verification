@@ -14,7 +14,7 @@ A web platform where accredited institutions anchor degree and licence credentia
 2. **Issuing.** The institution enters seven fields (institution, certificate number, holder name, degree title, programme, classification, award date). The backend builds the reference code (`<INSTITUTION>-<certificate number>`, for example `UNIVA-220001624`), computes a SHA-256 hash, and the institution signs `issueCredential(hash, referenceCode)` in MetaMask.
 3. **Verifying.** A verifier scans the QR code or opens the verify page, and re-enters the printed fields. The backend recomputes the hash, reads the record from the contract, checks the issuer and the revocation status, and returns one of three outcomes: *Genuine and active*, *Genuine but revoked*, or *Mismatch or not found*.
 
-The blockchain stores only the hash and the reference code. No names, titles or dates are written on-chain. The reference code is hashed together with the other fields and takes the place of a random salt.
+The blockchain stores only the hash, the reference code, the issuer's wallet address, and the issue and revocation times. No names, degree titles, programmes, classifications or award dates are written on-chain. The reference code is hashed together with the other fields and takes the place of a random salt.
 
 A certificate number is unique per institution. One institution cannot use the same number twice, but another institution can use it, because the institution code is part of the reference code.
 
@@ -69,8 +69,8 @@ A certificate number is unique per institution. One institution cannot use the s
 ### 1. Clone
 
 ```bash
-git clone [REPO_URL]
-cd [REPO_FOLDER]
+git clone https://github.com/aimable0/rwanda-credential-verification.git
+cd rwanda-credential-verification
 ```
 
 ### 2. Smart contract
@@ -202,6 +202,11 @@ ORDER BY scenario_type;
 - Runs on the Sepolia test network, not on a production chain.
 - One simulated "HEC" wallet controls accreditation. A multi-signature wallet would be the next step.
 - The system checks a certificate's details, not the identity of the person presenting it.
+- There is no random salt. The reference code keeps each hash input unique, but someone who knows a certificate number can test guesses of the other fields offline.
+- Verification still reads the PostgreSQL database to find a record's owner, so the server is in the path of every check. The contract already returns the full record by reference code (`getRecordByReferenceCode`), so this can move fully on-chain.
+- Verifiers must re-enter seven printed fields exactly. In acceptance testing, 10 of 21 checks on a genuine certificate failed on typing alone. A signed QR code that carries the fields is the planned replacement.
+- The database has no scheduled backup yet.
+- Credentials from institutions outside Rwanda are not covered.
 
 ## Author
 
