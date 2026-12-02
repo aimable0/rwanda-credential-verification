@@ -177,6 +177,60 @@ describe("verify page", () => {
     expect(screen.queryByText(/Issued by/)).not.toBeInTheDocument();
   });
 
+  it("shows no fallback note for a normal database-backed result", async () => {
+    mockApi({
+      ...baseRoutes([institution()]),
+      "POST /credentials/verify": { body: { ...genuine, source: "database" } },
+    });
+    renderAt("/verify?ref=T-001&inst=UNIVA");
+    await screen.findByRole("option", { name: "UNIVA - University A" });
+    await fillAndSubmit();
+
+    expect(await screen.findByRole("heading", { name: "Genuine and active" })).toBeInTheDocument();
+    expect(screen.queryByText(/platform database unavailable/)).not.toBeInTheDocument();
+  });
+
+  it("notes a chain-only result and keeps the institution name when the issuer was checked", async () => {
+    mockApi({
+      ...baseRoutes([institution()]),
+      "POST /credentials/verify": {
+        body: { ...genuine, source: "chain-fallback", issuerVerified: true },
+      },
+    });
+    renderAt("/verify?ref=T-001&inst=UNIVA");
+    await screen.findByRole("option", { name: "UNIVA - University A" });
+    await fillAndSubmit();
+
+    expect(
+      await screen.findByText(
+        "Verified directly from the blockchain (platform database unavailable).",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText("University A (UNIVA)")).toBeInTheDocument();
+  });
+
+  it("shows the issuer wallet instead of a name when the issuer could not be checked", async () => {
+    mockApi({
+      ...baseRoutes([institution()]),
+      "POST /credentials/verify": {
+        body: {
+          ...genuine,
+          source: "chain-fallback",
+          issuerVerified: false,
+          details: { ...genuine.details, issuerInstitution: null },
+        },
+      },
+    });
+    renderAt("/verify?ref=T-001&inst=UNIVA");
+    await screen.findByRole("option", { name: "UNIVA - University A" });
+    await fillAndSubmit();
+
+    expect(await screen.findByText(/platform database unavailable/)).toBeInTheDocument();
+    const issuedBy = screen.getByText("Issued by").nextElementSibling;
+    expect(issuedBy).toHaveTextContent(UNIVA_WALLET);
+    expect(screen.queryByText("University A (UNIVA)")).not.toBeInTheDocument();
+  });
+
   it("shows the server's error message, including its reference id", async () => {
     mockApi({
       ...baseRoutes([institution()]),

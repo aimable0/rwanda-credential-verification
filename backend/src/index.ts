@@ -1,5 +1,6 @@
 import app from "./app";
 import { logger } from "./logger";
+import { refreshInstitutionSnapshot } from "./institutionSnapshot";
 
 // Errors that escape every handler are logged before anything else happens.
 // An uncaught exception leaves the process in an unknown state, so it exits and
@@ -17,5 +18,10 @@ app.listen(PORT, () => {
   logger.info("Backend server running", { url: `http://localhost:${PORT}` });
   logger.info("Connected to Sepolia contract", {
     address: process.env.CONTRACT_ADDRESS,
+  });
+  // Refresh the institution snapshot used by chain-only verification. If the database
+  // is unreachable, the previous file (if any) is kept and a warning is logged.
+  void refreshInstitutionSnapshot().then((ok) => {
+    if (ok) logger.info("Institution snapshot refreshed");
   });
 });

@@ -13,7 +13,12 @@ import {
   getHecAddress,
   getOnChainCredential,
   isIssuerAccredited,
+  OnChainRecord,
 } from "./services/blockchain";
+import {
+  loadInstitutionSnapshot,
+  refreshInstitutionSnapshot,
+} from "./institutionSnapshot";
 import {
   AuthedRequest,
   loginHandler,
@@ -42,8 +47,9 @@ app.use(express.json());
 // so UNIVA-001 and UNIVB-001 are different records, while UNIVA cannot reuse UNIVA-001.
 const normalizeCertNumber = (s: string) =>
   s.trim().replace(/\s+/g, " ").toUpperCase();
+const normalizeInstitutionCode = (s: string) => s.trim().toUpperCase();
 const makeReferenceCode = (institutionCode: string, certNumber: string) =>
-  `${institutionCode.trim().toUpperCase()}-${certNumber}`;
+  `${normalizeInstitutionCode(institutionCode)}-${certNumber}`;
 
 // 1. Health & Config Check
 app.get("/api/health", async (_req: Request, res: Response) => {
@@ -271,6 +277,7 @@ app.post(
         "UPDATE institutions SET accreditation_status = 'ACCREDITED', decided_at = NOW() WHERE institution_id = $1 RETURNING *",
         [inst.institution_id],
       );
+      await refreshInstitutionSnapshot(); // best-effort, never throws
       res.json({
         message: `${inst.name} (${inst.code}) is now accredited`,
         institution: updated.rows[0],
@@ -300,6 +307,7 @@ app.post(
         "UPDATE institutions SET accreditation_status = 'REJECTED', decided_at = NOW() WHERE institution_id = $1 RETURNING *",
         [inst.institution_id],
       );
+      await refreshInstitutionSnapshot(); // best-effort, never throws
       res.json({
         message: `Application from ${inst.name} (${inst.code}) rejected`,
         institution: updated.rows[0],
@@ -335,6 +343,7 @@ app.post(
         "UPDATE institutions SET accreditation_status = 'SUSPENDED', decided_at = NOW() WHERE institution_id = $1 RETURNING *",
         [inst.institution_id],
       );
+      await refreshInstitutionSnapshot(); // best-effort, never throws
       res.json({
         message: `${inst.name} (${inst.code}) suspended`,
         institution: updated.rows[0],
@@ -564,6 +573,87 @@ app.get(
 
 // 6. Verification Endpoint
 // Mandatory field re-entry + reference code -> recompute hash -> check Sepolia contract -> log result
+
+type VerifyOutcome =
+  | "GENUINE_AND_ACTIVE"
+  | "GENUINE_BUT_REVOKED"
+  | "MISMATCH_OR_NOT_FOUND";
+
+// A database read inside the verify route failed. The route catches this one error type
+// and switches to the chain-only path; a blockchain or input error still behaves as before.
+class DatabaseReadError extends Error {
+  constructor(cause: unknown) {
+    super("Database read failed", { cause });
+    this.name = "DatabaseReadError";
+  }
+}
+
+async function dbRead(text: string, params?: any[]) {
+  try {
+    return await query(text, params);
+  } catch (err) {
+    throw new DatabaseReadError(err);
+  }
+}
+
+/**
+ * Chain-only verification, used when PostgreSQL cannot be read. The contract supplies
+ * the record; the institution snapshot file binds the on-chain issuer to the institution.
+ * Without a readable snapshot the issuer check is skipped and issuerVerified is false.
+ */
+async function verifyFromChainOnly(
+  onChain: OnChainRecord,
+  institutionCode: string,
+  recomputedHash: string,
+): Promise<{
+  outcome: VerifyOutcome;
+  details: Record<string, any>;
+  issuerVerified?: boolean;
+}> {
+  const mismatch = { outcome: "MISMATCH_OR_NOT_FOUND" as const, details: {} };
+  if (
+    !onChain.exists ||
+    onChain.credentialHash.toLowerCase() !== recomputedHash.toLowerCase()
+  ) {
+    return mismatch;
+  }
+
+  const snapshot = await loadInstitutionSnapshot();
+  let issuerVerified = false;
+  let issuerInstitution: { code: string; name: string } | null = null;
+  if (snapshot) {
+    const entry = snapshot.find(
+      (i) => String(i?.code ?? "").toUpperCase() === institutionCode,
+    );
+    // Same rule as the database path: an unknown code or an institution with no bound
+    // wallet cannot vouch for any record.
+    if (
+      !entry?.walletAddress ||
+      onChain.issuer.toLowerCase() !== String(entry.walletAddress).toLowerCase()
+    ) {
+      return mismatch;
+    }
+    issuerVerified = true;
+    issuerInstitution = { code: entry.code, name: entry.name };
+  }
+
+  return {
+    outcome:
+      onChain.revocationTimestamp > 0
+        ? "GENUINE_BUT_REVOKED"
+        : "GENUINE_AND_ACTIVE",
+    issuerVerified,
+    details: {
+      recomputedHash,
+      anchoredHash: onChain.credentialHash,
+      issuerAddress: onChain.issuer,
+      issuerInstitution,
+      issuedAtTimestamp: onChain.issuedAt,
+      revocationTimestamp: onChain.revocationTimestamp,
+    },
+  };
+}
+
 app.post("/api/credentials/verify", async (req: Request, res: Response) => {
   const startTime = Date.now();
   try {
@@ -604,23 +694,10 @@ app.post("/api/credentials/verify", async (req: Request, res: Response) => {
       });
     }
 
-    // Step 3 (Figure 3.5b): Look up the stored record for this reference_code
-    const credRes = await query(
-      "SELECT * FROM credentials WHERE reference_code = $1",
-      [lookupCode],
-    );
-
-    let outcome:
-      | "GENUINE_AND_ACTIVE"
-      | "GENUINE_BUT_REVOKED"
-      | "MISMATCH_OR_NOT_FOUND" = "MISMATCH_OR_NOT_FOUND";
-    let details: Record<string, any> = {};
-
-    if (credRes.rows.length > 0) {
-      const dbRecord = credRes.rows[0];
-
-      // Step 4 (Figure 3.5b): Recompute the hash from the entered fields (the certificate number is one of the hashed fields)
-      const recomputedHash = computeCredentialHash({
+    // Step 4 (Figure 3.5b): Recompute the hash from the entered fields (the certificate
+    // number is one of the hashed fields). Shared by the database and chain-only paths.
+    const recomputeHash = () =>
+      computeCredentialHash({
         institution,
         credentialId: lookupCode,
         holderName,
@@ -630,70 +707,126 @@ app.post("/api/credentials/verify", async (req: Request, res: Response) => {
         awardDate,
       });
 
-      // Steps 5-8 (Figure 3.5b): Query anchored hash and revocation status from Sepolia Smart Contract
-      const onChain = await getOnChainCredential(lookupCode);
+    let outcome: VerifyOutcome = "MISMATCH_OR_NOT_FOUND";
+    let details: Record<string, any> = {};
+    let source: "database" | "chain-fallback" = "database";
+    let issuerVerified: boolean | undefined;
 
-      // The on-chain issuer must be the wallet bound to the institution that owns this record.
-      // This rejects records anchored by an outside wallet (for example a squatted reference code).
-      const ownerRes = await query(
-        "SELECT code, name, wallet_address FROM institutions WHERE institution_id = $1",
-        [dbRecord.institution_id],
+    try {
+      // Step 3 (Figure 3.5b): Look up the stored record for this reference_code
+      const credRes = await dbRead(
+        "SELECT * FROM credentials WHERE reference_code = $1",
+        [lookupCode],
       );
-      const boundWallet: string | null =
-        ownerRes.rows[0]?.wallet_address ?? null;
-      const issuerMatchesInstitution =
-        onChain.exists &&
-        !!boundWallet &&
-        onChain.issuer.toLowerCase() === boundWallet.toLowerCase();
 
-      // Step 9 (Figure 3.5b): Compare recomputed hash to on-chain anchored hash & check revocation timestamp
-      if (
-        onChain.exists &&
-        issuerMatchesInstitution &&
-        onChain.credentialHash.toLowerCase() === recomputedHash.toLowerCase()
-      ) {
-        if (onChain.revocationTimestamp > 0) {
-          outcome = "GENUINE_BUT_REVOKED";
+      if (credRes.rows.length > 0) {
+        const dbRecord = credRes.rows[0];
+
+        const recomputedHash = recomputeHash();
+
+        // Steps 5-8 (Figure 3.5b): Query anchored hash and revocation status from Sepolia Smart Contract
+        const onChain = await getOnChainCredential(lookupCode);
+
+        // The on-chain issuer must be the wallet bound to the institution that owns this record.
+        // This rejects records anchored by an outside wallet (for example a squatted reference code).
+        const ownerRes = await dbRead(
+          "SELECT code, name, wallet_address FROM institutions WHERE institution_id = $1",
+          [dbRecord.institution_id],
+        );
+        const boundWallet: string | null =
+          ownerRes.rows[0]?.wallet_address ?? null;
+        const issuerMatchesInstitution =
+          onChain.exists &&
+          !!boundWallet &&
+          onChain.issuer.toLowerCase() === boundWallet.toLowerCase();
+
+        // Step 9 (Figure 3.5b): Compare recomputed hash to on-chain anchored hash & check revocation timestamp
+        if (
+          onChain.exists &&
+          issuerMatchesInstitution &&
+          onChain.credentialHash.toLowerCase() === recomputedHash.toLowerCase()
+        ) {
+          if (onChain.revocationTimestamp > 0) {
+            outcome = "GENUINE_BUT_REVOKED";
+          } else {
+            outcome = "GENUINE_AND_ACTIVE";
+          }
         } else {
-          outcome = "GENUINE_AND_ACTIVE";
+          outcome = "MISMATCH_OR_NOT_FOUND";
         }
-      } else {
-        outcome = "MISMATCH_OR_NOT_FOUND";
-      }
 
-      // Record details are returned only when the entered fields match the anchored record.
-      // On a mismatch the caller learns the outcome and nothing else: no on-chain hash,
-      // no issuer wallet, and no hint about which field was wrong.
-      details =
-        outcome === "MISMATCH_OR_NOT_FOUND"
-          ? {}
-          : {
-              recomputedHash,
-              anchoredHash: onChain.credentialHash,
-              issuerAddress: onChain.issuer,
-              issuerInstitution: {
-                code: ownerRes.rows[0]?.code,
-                name: ownerRes.rows[0]?.name,
-              },
-              issuedAtTimestamp: onChain.issuedAt,
-              revocationTimestamp: onChain.revocationTimestamp,
-            };
-    } else {
-      // Reference code not found in the off-chain table. The chain is still queried so
-      // response times stay comparable across scenarios, but nothing from it is returned.
-      await getOnChainCredential(lookupCode);
-      outcome = "MISMATCH_OR_NOT_FOUND";
-      details = {};
+        // Record details are returned only when the entered fields match the anchored record.
+        // On a mismatch the caller learns the outcome and nothing else: no on-chain hash,
+        // no issuer wallet, and no hint about which field was wrong.
+        details =
+          outcome === "MISMATCH_OR_NOT_FOUND"
+            ? {}
+            : {
+                recomputedHash,
+                anchoredHash: onChain.credentialHash,
+                issuerAddress: onChain.issuer,
+                issuerInstitution: {
+                  code: ownerRes.rows[0]?.code,
+                  name: ownerRes.rows[0]?.name,
+                },
+                issuedAtTimestamp: onChain.issuedAt,
+                revocationTimestamp: onChain.revocationTimestamp,
+              };
+      } else {
+        // Reference code not found in the off-chain table. The chain is still queried so
+        // response times stay comparable across scenarios, but nothing from it is returned.
+        await getOnChainCredential(lookupCode);
+        outcome = "MISMATCH_OR_NOT_FOUND";
+        details = {};
+      }
+    } catch (err) {
+      if (!(err instanceof DatabaseReadError)) throw err;
+
+      // PostgreSQL is unavailable: verify against the contract alone.
+      logger.warn(
+        "Database unavailable during verification, using the chain-only path",
+        { referenceCode: lookupCode },
+        err.cause,
+      );
+      source = "chain-fallback";
+      const recomputedHash = recomputeHash();
+      let onChain: OnChainRecord;
+      try {
+        onChain = await getOnChainCredential(lookupCode);
+      } catch (chainErr) {
+        logger.warn(
+          "Blockchain lookup failed during chain-only verification",
+          { referenceCode: lookupCode },
+          chainErr,
+        );
+        return res.status(503).json({
+          error: "Could not check the blockchain right now. Please try again.",
+        });
+      }
+      ({ outcome, details, issuerVerified } = await verifyFromChainOnly(
+        onChain,
+        normalizeInstitutionCode(String(institution)),
+        recomputedHash,
+      ));
     }
 
     const responseTimeMs = Date.now() - startTime;
 
-    // Step 12 (Figure 3.5b): Record attempt in verification_logs for Objective 3 evaluation
-    await query(
-      `INSERT INTO verification_logs (reference_code, scenario_type, result, response_time_ms)
-       VALUES ($1, $2, $3, $4)`,
-      [lookupCode, scenarioType.toUpperCase(), outcome, responseTimeMs],
-    );
+    // Step 12 (Figure 3.5b): Record attempt in verification_logs for Objective 3 evaluation.
+    // A failed log write must not hide the verification result from the verifier.
+    try {
+      await query(
+        `INSERT INTO verification_logs (reference_code, scenario_type, result, response_time_ms)
+         VALUES ($1, $2, $3, $4)`,
+        [lookupCode, scenarioType.toUpperCase(), outcome, responseTimeMs],
+      );
+    } catch (logErr) {
+      logger.warn(
+        "Could not record the verification attempt",
+        { referenceCode: lookupCode, result: outcome, source },
+        logErr,
+      );
+    }
 
     // Step 10 (Figure 3.5b): Return result
     res.json({
@@ -703,6 +836,8 @@ app.post("/api/credentials/verify", async (req: Request, res: Response) => {
       responseTimeMs,
       scenarioType: scenarioType.toUpperCase(),
       details,
+      source,
+      ...(issuerVerified === undefined ? {} : { issuerVerified }),
     });
   } catch (err: any) {
     sendServerError(req, res, err);

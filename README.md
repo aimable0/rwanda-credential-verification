@@ -203,7 +203,7 @@ ORDER BY scenario_type;
 - One simulated "HEC" wallet controls accreditation. A multi-signature wallet would be the next step.
 - The system checks a certificate's details, not the identity of the person presenting it.
 - There is no random salt. The reference code keeps each hash input unique, but someone who knows a certificate number can test guesses of the other fields offline.
-- Verification still reads the PostgreSQL database to find a record's owner, so the server is in the path of every check. The contract already returns the full record by reference code (`getRecordByReferenceCode`), so this can move fully on-chain.
+- Verification no longer depends on the PostgreSQL database. If the database cannot be read, the backend verifies against the contract alone (`getRecordByReferenceCode`) and marks the response `source: "chain-fallback"`. In that mode, the institution name and the issuer-to-institution binding come from a snapshot file (`backend/data/institutions-snapshot.json`), which is rewritten on server start and after every HEC approval, rejection or suspension. If the file is missing or unreadable, the issuer check is skipped, the response says `issuerVerified: false`, and the page shows the issuer wallet instead of an institution name. Attempts made while the database is down are not written to `verification_logs`. The backend server itself is still in the path of every check.
 - Verifiers must re-enter seven printed fields exactly. In acceptance testing, 10 of 21 checks on a genuine certificate failed on typing alone. A signed QR code that carries the fields is the planned replacement.
 - The database has no scheduled backup yet.
 - Credentials from institutions outside Rwanda are not covered.

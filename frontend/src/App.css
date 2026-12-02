@@ -786,6 +786,12 @@ a {
   font-size: 0.92rem;
 }
 
+.source-note {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
 /* ---------- Key/value facts ---------- */
 
 .facts {

@@ -2229,6 +2229,11 @@ function VerifyPage({ institutions }: { institutions: Institution[] }) {
   // On a mismatch the backend returns no record details, so none are shown
   const hasDetails =
     !!verifyResponse && verifyResponse.result !== "MISMATCH_OR_NOT_FOUND";
+  // Chain-only fallback: the database was down. Without the institution snapshot the
+  // issuer could not be tied to an institution, so the wallet is shown instead of a name.
+  const fromChainFallback = verifyResponse?.source === "chain-fallback";
+  const issuerUnverified =
+    fromChainFallback && verifyResponse?.issuerVerified === false;
 
   return (
     <>
@@ -2446,6 +2451,12 @@ function VerifyPage({ institutions }: { institutions: Institution[] }) {
                   <p>{meta.text}</p>
                 </div>
               </div>
+              {fromChainFallback && (
+                <p className="source-note">
+                  Verified directly from the blockchain (platform database
+                  unavailable).
+                </p>
+              )}
 
               <dl className="facts">
                 <div className="fact">
@@ -2464,7 +2475,16 @@ function VerifyPage({ institutions }: { institutions: Institution[] }) {
                 </div>
                 {hasDetails && (
                   <>
-                    {verifyResponse.details?.issuerInstitution?.name && (
+                    {issuerUnverified && verifyResponse.details?.issuerAddress && (
+                      <div className="fact">
+                        <dt>Issued by</dt>
+                        <dd className="mono">
+                          {verifyResponse.details.issuerAddress}
+                        </dd>
+                      </div>
+                    )}
+                    {!issuerUnverified &&
+                      verifyResponse.details?.issuerInstitution?.name && (
                       <div className="fact">
                         <dt>Issued by</dt>
                         <dd>

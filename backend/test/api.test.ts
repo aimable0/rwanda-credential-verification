@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
 import request from "supertest";
 import { query } from "../src/db";
 import {
@@ -31,7 +34,23 @@ const mockChain = vi.mocked(getOnChainCredential);
 /** SQL text of every query the route ran, for asserting what was (not) written. */
 const sqlCalls = () => mockQuery.mock.calls.map(([sql]) => String(sql));
 
+// The institution snapshot goes to a temp directory, never to backend/data.
+let tmpDir: string;
+let snapshotFile: string;
+beforeAll(() => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rcv-api-test-"));
+});
+afterAll(() => {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+const writeSnapshot = (entries: object[]) =>
+  fs.writeFileSync(snapshotFile, JSON.stringify(entries));
+const readSnapshot = () => JSON.parse(fs.readFileSync(snapshotFile, "utf8"));
+
 beforeEach(() => {
+  snapshotFile = path.join(tmpDir, `snapshot-${Math.random().toString(36).slice(2)}.json`);
+  process.env.INSTITUTIONS_SNAPSHOT_PATH = snapshotFile;
   mockQuery.mockReset();
   mockQuery.mockImplementation(fakeQuery([]) as never);
   mockChain.mockReset();
@@ -264,6 +283,70 @@ describe("HEC admin routes", () => {
       .post("/api/admin/institutions/UNIVA/reject")
       .set("Authorization", `Bearer ${token}`);
     expect(res.status).toBe(409);
+    expect(fs.existsSync(snapshotFile)).toBe(false);
+  });
+
+  it.each([
+    ["approve", "PENDING"],
+    ["reject", "PENDING"],
+    ["suspend", "ACCREDITED"],
+  ])("rewrites the institution snapshot after %s", async (action, from) => {
+    if (action === "suspend") vi.mocked(isIssuerAccredited).mockResolvedValue(false);
+    mockQuery.mockImplementation(
+      fakeQuery([
+        ["SELECT * FROM institutions", [institution({ accreditation_status: from })]],
+        ["UPDATE institutions", [institution()]],
+        ["accreditation_status FROM institutions", [
+          institution({ accreditation_status: "SUSPENDED" }),
+          institution({ code: "UNIVB", name: "University B", wallet_address: null, accreditation_status: "PENDING" }),
+        ]],
+      ]) as never,
+    );
+    const token = await loginAs(app, HEC);
+    const res = await request(app)
+      .post(`/api/admin/institutions/UNIVA/${action}`)
+      .set("Authorization", `Bearer ${token}`);
+    expect(res.status).toBe(200);
+    expect(readSnapshot()).toEqual([
+      { code: "UNIVA", name: "University A", walletAddress: UNIVA_WALLET.address.toLowerCase(), status: "SUSPENDED" },
+      { code: "UNIVB", name: "University B", walletAddress: null, status: "PENDING" },
+    ]);
+  });
+
+  it("still completes the decision when the snapshot cannot be written", async () => {
+    // A regular file where the snapshot's directory should be makes the write fail.
+    const blocker = path.join(tmpDir, "not-a-directory");
+    fs.writeFileSync(blocker, "");
+    process.env.INSTITUTIONS_SNAPSHOT_PATH = path.join(blocker, "snapshot.json");
+    mockQuery.mockImplementation(
+      fakeQuery([
+        ["SELECT * FROM institutions", [institution({ accreditation_status: "PENDING" })]],
+        ["UPDATE institutions", [institution({ accreditation_status: "REJECTED" })]],
+      ]) as never,
+    );
+    const token = await loginAs(app, HEC);
+    const res = await request(app)
+      .post("/api/admin/institutions/UNIVA/reject")
+      .set("Authorization", `Bearer ${token}`);
+    expect(res.status).toBe(200);
+    expect(res.body.institution.accreditation_status).toBe("REJECTED");
+  });
+
+  it("still completes the decision when the snapshot query fails", async () => {
+    const routes = fakeQuery([
+      ["SELECT * FROM institutions", [institution({ accreditation_status: "PENDING" })]],
+      ["UPDATE institutions", [institution({ accreditation_status: "REJECTED" })]],
+    ]);
+    mockQuery.mockImplementation((async (sql: string, params?: unknown[]) => {
+      if (sql.includes("accreditation_status FROM institutions")) throw new Error("connection lost");
+      return routes(sql, params);
+    }) as never);
+    const token = await loginAs(app, HEC);
+    const res = await request(app)
+      .post("/api/admin/institutions/UNIVA/reject")
+      .set("Authorization", `Bearer ${token}`);
+    expect(res.status).toBe(200);
+    expect(fs.existsSync(snapshotFile)).toBe(false);
   });
 });
 
@@ -443,6 +526,8 @@ describe("POST /api/credentials/verify", () => {
     expect(res.body.result).toBe("GENUINE_AND_ACTIVE");
     expect(res.body.referenceCode).toBe("UNIVA-T-001");
     expect(res.body.details.issuerInstitution).toEqual({ code: "UNIVA", name: "University A" });
+    expect(res.body.source).toBe("database");
+    expect(res.body).not.toHaveProperty("issuerVerified");
     expect(loggedResult()?.slice(0, 3)).toEqual(["UNIVA-T-001", "GENUINE", "GENUINE_AND_ACTIVE"]);
   });
 
@@ -489,5 +574,166 @@ describe("POST /api/credentials/verify", () => {
       .send({ ...verifyBody, degreeTitle: "" });
     expect(res.status).toBe(400);
     expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it("still returns the result when the log write fails", async () => {
+    setup();
+    const routes = mockQuery.getMockImplementation()!;
+    mockQuery.mockImplementation((async (sql: string, params?: unknown[]) => {
+      if (sql.includes("INSERT INTO verification_logs")) throw new Error("disk full");
+      return routes(sql, params);
+    }) as never);
+    const res = await request(app).post("/api/credentials/verify").send(verifyBody);
+    expect(res.status).toBe(200);
+    expect(res.body.result).toBe("GENUINE_AND_ACTIVE");
+    expect(res.body.source).toBe("database");
+  });
+
+  it("keeps the 500 for a blockchain error when the database is up", async () => {
+    setup();
+    mockChain.mockRejectedValue(new Error("RPC timeout"));
+    const res = await request(app).post("/api/credentials/verify").send(verifyBody);
+    expect(res.status).toBe(500);
+  });
+
+  describe("when the database is unavailable", () => {
+    const UNIVA_ENTRY = {
+      code: "UNIVA",
+      name: "University A",
+      walletAddress: UNIVA_WALLET.address.toLowerCase(),
+      status: "ACCREDITED",
+    };
+
+    /** Every database query fails, as when PostgreSQL is stopped. */
+    function databaseDown(chain: Partial<typeof NOT_ON_CHAIN> = {}) {
+      setup(chain);
+      mockQuery.mockRejectedValue(new Error("connect ECONNREFUSED 127.0.0.1:5432"));
+    }
+
+    const verify = (body: object = verifyBody) =>
+      request(app).post("/api/credentials/verify").send(body);
+
+    it("confirms a genuine credential from the chain", async () => {
+      databaseDown();
+      writeSnapshot([UNIVA_ENTRY]);
+      const res = await verify();
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({
+        referenceCode: "UNIVA-T-001",
+        certificateNumber: "T-001",
+        result: "GENUINE_AND_ACTIVE",
+        scenarioType: "GENUINE",
+        source: "chain-fallback",
+        issuerVerified: true,
+      });
+      expect(res.body.details).toEqual({
+        recomputedHash: anchoredHash,
+        anchoredHash,
+        issuerAddress: UNIVA_WALLET.address,
+        issuerInstitution: { code: "UNIVA", name: "University A" },
+        issuedAtTimestamp: 1760000000,
+        revocationTimestamp: 0,
+      });
+      expect(mockChain).toHaveBeenCalledWith("UNIVA-T-001");
+    });
+
+    it("normalises the typed fields the same way as the database path", async () => {
+      databaseDown();
+      writeSnapshot([UNIVA_ENTRY]);
+      const res = await verify({
+        ...verifyBody,
+        institution: " univa ",
+        holderName: "  DUKUNDIMANA   desire",
+        referenceCode: " t-001 ",
+      });
+      expect(res.body.result).toBe("GENUINE_AND_ACTIVE");
+      expect(mockChain).toHaveBeenCalledWith("UNIVA-T-001");
+    });
+
+    it("reports a revoked credential", async () => {
+      databaseDown({ revocationTimestamp: 1770000000 });
+      writeSnapshot([UNIVA_ENTRY]);
+      const res = await verify();
+      expect(res.body.result).toBe("GENUINE_BUT_REVOKED");
+      expect(res.body.source).toBe("chain-fallback");
+      expect(res.body.details.revocationTimestamp).toBe(1770000000);
+    });
+
+    it("returns no record details when one field was altered", async () => {
+      databaseDown();
+      writeSnapshot([UNIVA_ENTRY]);
+      const res = await verify({ ...verifyBody, holderName: "Someone Else" });
+      expect(res.status).toBe(200);
+      expect(res.body.result).toBe("MISMATCH_OR_NOT_FOUND");
+      expect(res.body.details).toEqual({});
+      expect(res.body.source).toBe("chain-fallback");
+      expect(JSON.stringify(res.body)).not.toContain(anchoredHash);
+      expect(JSON.stringify(res.body)).not.toContain(UNIVA_WALLET.address);
+    });
+
+    it("reports a reference code that is not on-chain", async () => {
+      databaseDown({ exists: false, credentialHash: NOT_ON_CHAIN.credentialHash });
+      writeSnapshot([UNIVA_ENTRY]);
+      const res = await verify();
+      expect(res.body.result).toBe("MISMATCH_OR_NOT_FOUND");
+      expect(res.body.details).toEqual({});
+    });
+
+    it("rejects a record when the snapshot binds the code to another wallet", async () => {
+      databaseDown();
+      writeSnapshot([{ ...UNIVA_ENTRY, walletAddress: OTHER_WALLET.address }]);
+      const res = await verify();
+      expect(res.body.result).toBe("MISMATCH_OR_NOT_FOUND");
+      expect(res.body.details).toEqual({});
+    });
+
+    it("rejects a record whose institution code is not in the snapshot", async () => {
+      databaseDown();
+      writeSnapshot([{ ...UNIVA_ENTRY, code: "UNIVB" }]);
+      const res = await verify();
+      expect(res.body.result).toBe("MISMATCH_OR_NOT_FOUND");
+    });
+
+    it.each([
+      ["missing", () => {}],
+      ["unreadable", () => fs.writeFileSync(snapshotFile, "{not json")],
+    ])("skips the issuer check when the snapshot is %s, and says so", async (_label, prepare) => {
+      databaseDown();
+      prepare();
+      const res = await verify();
+      expect(res.body.result).toBe("GENUINE_AND_ACTIVE");
+      expect(res.body.issuerVerified).toBe(false);
+      expect(res.body.details.issuerInstitution).toBeNull();
+      expect(res.body.details.issuerAddress).toBe(UNIVA_WALLET.address);
+    });
+
+    it("falls back when only the second database read fails", async () => {
+      setup();
+      writeSnapshot([UNIVA_ENTRY]);
+      const routes = mockQuery.getMockImplementation()!;
+      mockQuery.mockImplementation((async (sql: string, params?: unknown[]) => {
+        if (sql.includes("FROM institutions WHERE institution_id")) throw new Error("connection reset");
+        return routes(sql, params);
+      }) as never);
+      const res = await verify();
+      expect(res.body.result).toBe("GENUINE_AND_ACTIVE");
+      expect(res.body.source).toBe("chain-fallback");
+    });
+
+    it("still returns the result although the log write fails", async () => {
+      databaseDown();
+      writeSnapshot([UNIVA_ENTRY]);
+      const res = await verify();
+      expect(res.status).toBe(200);
+      expect(sqlCalls().some((s) => s.includes("INSERT INTO verification_logs"))).toBe(true);
+    });
+
+    it("returns 503 when the blockchain cannot be read either", async () => {
+      databaseDown();
+      mockChain.mockRejectedValue(new Error("RPC timeout"));
+      const res = await verify();
+      expect(res.status).toBe(503);
+      expect(res.body.error).toMatch(/Could not check the blockchain/);
+    });
   });
 });

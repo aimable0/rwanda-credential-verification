@@ -8,6 +8,9 @@ build/
 contracts/out/
 contracts/cache/
 
+# Generated at runtime (institution snapshot for chain-only verification)
+backend/data/
+
 # Environment variables & secrets
 .env
 .env.local
